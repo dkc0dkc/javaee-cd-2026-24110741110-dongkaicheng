@@ -167,7 +167,8 @@ public class MemberService {
 
     /**
      * 手工调整会员积分：delta 为正表示加分，为负表示扣分；扣分不能超过当前余额。
-     * 调整结果同时写入积分流水，便于审计。
+     * 职责拆分为「余额变更 applyPointsDelta」与「流水记录 recordPointLog」两步，
+     * 二者在同一事务内提交，符合单一职责原则。
      */
     public static void adjustPoints(long memberId, int delta, String remark) throws SQLException {
         if (memberId <= 0) throw new IllegalArgumentException("请选择会员");
@@ -175,30 +176,38 @@ public class MemberService {
         try (Connection c = DB.get()) {
             c.setAutoCommit(false);
             try {
-                int current;
-                try (PreparedStatement ps = c.prepareStatement("SELECT points FROM member WHERE id=? FOR UPDATE")) {
-                    ps.setLong(1, memberId);
-                    try (ResultSet rs = ps.executeQuery()) {
-                        if (!rs.next()) throw new IllegalArgumentException("会员不存在");
-                        current = rs.getInt(1);
-                    }
-                }
-                int after = current + delta;
-                if (after < 0)
-                    throw new IllegalArgumentException("积分不足：当前 " + current + " 分，无法扣减 " + (-delta) + " 分");
-                try (PreparedStatement ps = c.prepareStatement("UPDATE member SET points=? WHERE id=?")) {
-                    ps.setInt(1, after);
-                    ps.setLong(2, memberId);
-                    ps.executeUpdate();
-                }
+                applyPointsDelta(c, memberId, delta);
                 String note = (remark == null || remark.trim().isEmpty())
                         ? (delta > 0 ? "手工加分" : "手工扣分") : remark.trim();
-                insertLog(c, memberId, null, delta > 0 ? "EARN" : "REDEEM", delta, note);
+                recordPointLog(c, memberId, null, delta > 0 ? "EARN" : "REDEEM", delta, note);
                 c.commit();
             } catch (Exception e) {
                 c.rollback();
                 throw e;
             }
+        }
+    }
+
+    /**
+     * 余额变更（单一职责）：行锁校验余额并写回 points，不负责流水记录。
+     * delta 为正加分、为负扣分；扣分后余额不得为负。
+     */
+    private static void applyPointsDelta(Connection c, long memberId, int delta) throws SQLException {
+        int current;
+        try (PreparedStatement ps = c.prepareStatement("SELECT points FROM member WHERE id=? FOR UPDATE")) {
+            ps.setLong(1, memberId);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (!rs.next()) throw new IllegalArgumentException("会员不存在");
+                current = rs.getInt(1);
+            }
+        }
+        int after = current + delta;
+        if (after < 0)
+            throw new IllegalArgumentException("积分不足：当前 " + current + " 分，无法扣减 " + (-delta) + " 分");
+        try (PreparedStatement ps = c.prepareStatement("UPDATE member SET points=? WHERE id=?")) {
+            ps.setInt(1, after);
+            ps.setLong(2, memberId);
+            ps.executeUpdate();
         }
     }
 
@@ -256,7 +265,7 @@ public class MemberService {
             ps.setLong(2, memberId);
             ps.executeUpdate();
         }
-        insertLog(c, memberId, null, "REDEEM", -points, remark);
+        recordPointLog(c, memberId, null, "REDEEM", -points, remark);
     }
 
     /** 累计积分（实付 1 元 = 1 积分，向下取整）并写 EARN 流水。 */
@@ -267,11 +276,15 @@ public class MemberService {
             ps.setLong(2, memberId);
             ps.executeUpdate();
         }
-        insertLog(c, memberId, orderId, "EARN", points, remark);
+        recordPointLog(c, memberId, orderId, "EARN", points, remark);
     }
 
-    private static void insertLog(Connection c, long memberId, Long orderId, String type,
-                                  int points, String remark) throws SQLException {
+    /**
+     * 积分流水记录（单一职责）：独立写入 point_log，供扣减/累计/手工调整复用。
+     * points 为带符号变动值：EARN 为正、REDEEM 为负；order_id 可空。
+     */
+    public static void recordPointLog(Connection c, long memberId, Long orderId, String type,
+                                      int points, String remark) throws SQLException {
         String sql = "INSERT INTO point_log(member_id, order_id, log_type, points, remark) VALUES (?,?,?,?,?)";
         try (PreparedStatement ps = c.prepareStatement(sql)) {
             ps.setLong(1, memberId);

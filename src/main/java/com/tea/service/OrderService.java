@@ -39,116 +39,138 @@ public class OrderService {
     }
 
     /** 创建订单：一个事务内完成「算价 → 验库存 → 扣库存 → 写订单」。任一环节失败整体回滚。 */
+    /** 创建订单：一个事务内编排「算价 → 验库存 → 扣库存 → 写订单与明细 → 低库存预警」，任一环节失败整体回滚。 */
     public static long create(Integer memberId, List<Line> lines, List<String> warnings) throws Exception {
         if (lines == null || lines.isEmpty()) throw new IllegalArgumentException("购物车为空");
         try (Connection c = DB.get()) {
             c.setAutoCommit(false);
             try {
-                // 1. 按服务端价格计算金额
-                BigDecimal amount = BigDecimal.ZERO;
                 Map<Long, Integer> productQty = new LinkedHashMap<>();  // productId -> 杯数
-                List<Object[]> itemRows = new ArrayList<>();
-                for (Line ln : lines) {
-                    if (ln.quantity <= 0) throw new IllegalArgumentException("数量必须大于 0");
-                    BigDecimal price;
-                    String pname, spec;
-                    long pid;
-                    try (PreparedStatement ps = c.prepareStatement(
-                            "SELECT p.id, p.name, s.spec_name, s.price " +
-                            "FROM product_spec s JOIN product p ON p.id=s.product_id WHERE s.id=?")) {
-                        ps.setLong(1, ln.specId);
-                        try (ResultSet rs = ps.executeQuery()) {
-                            if (!rs.next()) throw new IllegalArgumentException("饮品规格不存在: " + ln.specId);
-                            pid = rs.getLong(1);
-                            pname = rs.getString(2);
-                            spec = rs.getString(3);
-                            price = rs.getBigDecimal(4);
-                        }
-                    }
-                    BigDecimal subtotal = price.multiply(BigDecimal.valueOf(ln.quantity));
-                    amount = amount.add(subtotal);
-                    itemRows.add(new Object[]{pid, pname, spec, price, ln.quantity, subtotal});
-                    productQty.merge(pid, ln.quantity, Integer::sum);
-                }
-
-                // 2. 库存校验（先全部校验，再做扣减，避免部分扣减）
-                for (Map.Entry<Long, Integer> e : productQty.entrySet()) {
-                    try (PreparedStatement ps = c.prepareStatement(
-                            "SELECT name, quantity FROM stock WHERE product_id=?")) {
-                        ps.setLong(1, e.getKey());
-                        try (ResultSet rs = ps.executeQuery()) {
-                            while (rs.next()) {
-                                if (rs.getInt(2) < e.getValue()) {
-                                    throw new IllegalArgumentException("库存不足: " + rs.getString(1)
-                                            + "（需 " + e.getValue() + "，余 " + rs.getInt(2) + "）");
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // 3. 扣减库存（带条件更新兜底，防并发超卖）
-                for (Map.Entry<Long, Integer> e : productQty.entrySet()) {
-                    try (PreparedStatement ps = c.prepareStatement(
-                            "UPDATE stock SET quantity=quantity-? WHERE product_id=? AND quantity>=?")) {
-                        ps.setInt(1, e.getValue());
-                        ps.setLong(2, e.getKey());
-                        ps.setInt(3, e.getValue());
-                        if (ps.executeUpdate() == 0) throw new IllegalArgumentException("库存不足，下单失败");
-                    }
-                }
-
-                // 4. 写订单 + 明细
-                String orderNo = "T" + new SimpleDateFormat("yyyyMMddHHmmss").format(new Date())
-                        + String.format("%03d", new Random().nextInt(1000));
-                long orderId;
-                try (PreparedStatement po = c.prepareStatement(
-                        "INSERT INTO orders(order_no, member_id, amount, status) VALUES (?,?,?,'CREATED')",
-                        Statement.RETURN_GENERATED_KEYS)) {
-                    po.setString(1, orderNo);
-                    if (memberId == null) po.setNull(2, Types.BIGINT);
-                    else po.setLong(2, memberId);
-                    po.setBigDecimal(3, amount);
-                    po.executeUpdate();
-                    try (ResultSet keys = po.getGeneratedKeys()) {
-                        keys.next();
-                        orderId = keys.getLong(1);
-                    }
-                }
-                try (PreparedStatement pi = c.prepareStatement(
-                        "INSERT INTO order_item(order_id, product_id, product_name, spec_name, price, quantity, subtotal) " +
-                        "VALUES (?,?,?,?,?,?,?)")) {
-                    for (Object[] r : itemRows) {
-                        pi.setLong(1, orderId);
-                        pi.setLong(2, (Long) r[0]);
-                        pi.setString(3, (String) r[1]);
-                        pi.setString(4, (String) r[2]);
-                        pi.setBigDecimal(5, (BigDecimal) r[3]);
-                        pi.setInt(6, (Integer) r[4]);
-                        pi.setBigDecimal(7, (BigDecimal) r[5]);
-                        pi.executeUpdate();
-                    }
-                }
-
-                // 5. 低库存预警（扣减后低于阈值的原料）
-                for (Long pid : productQty.keySet()) {
-                    try (PreparedStatement ps = c.prepareStatement(
-                            "SELECT name, quantity, threshold FROM stock WHERE product_id=? AND quantity < threshold")) {
-                        ps.setLong(1, pid);
-                        try (ResultSet rs = ps.executeQuery()) {
-                            while (rs.next()) {
-                                warnings.add("⚠ 库存预警: " + rs.getString(1)
-                                        + " 仅剩 " + rs.getInt(2) + " " + "（阈值 " + rs.getInt(3) + "），请及时补货");
-                            }
-                        }
-                    }
-                }
-
+                List<Object[]> itemRows = new ArrayList<>();             // 订单明细行
+                BigDecimal amount = calculatePrice(c, lines, itemRows, productQty);
+                checkInventory(c, productQty);
+                deductInventory(c, productQty);
+                long orderId = saveOrder(c, memberId, amount, itemRows);
+                warnLowStock(c, productQty, warnings);
                 c.commit();
                 return orderId;
             } catch (Exception ex) {
                 c.rollback();
                 throw ex;
+            }
+        }
+    }
+
+    /** 按服务端 product_spec.price 计算金额，并汇总明细行与每款饮品杯数（不信任前端金额）。 */
+    private static BigDecimal calculatePrice(Connection c, List<Line> lines,
+                                             List<Object[]> itemRows,
+                                             Map<Long, Integer> productQty) throws SQLException {
+        BigDecimal amount = BigDecimal.ZERO;
+        for (Line ln : lines) {
+            if (ln.quantity <= 0) throw new IllegalArgumentException("数量必须大于 0");
+            BigDecimal price;
+            String pname, spec;
+            long pid;
+            try (PreparedStatement ps = c.prepareStatement(
+                    "SELECT p.id, p.name, s.spec_name, s.price " +
+                    "FROM product_spec s JOIN product p ON p.id=s.product_id WHERE s.id=?")) {
+                ps.setLong(1, ln.specId);
+                try (ResultSet rs = ps.executeQuery()) {
+                    if (!rs.next()) throw new IllegalArgumentException("饮品规格不存在: " + ln.specId);
+                    pid = rs.getLong(1);
+                    pname = rs.getString(2);
+                    spec = rs.getString(3);
+                    price = rs.getBigDecimal(4);
+                }
+            }
+            BigDecimal subtotal = price.multiply(BigDecimal.valueOf(ln.quantity));
+            amount = amount.add(subtotal);
+            itemRows.add(new Object[]{pid, pname, spec, price, ln.quantity, subtotal});
+            productQty.merge(pid, ln.quantity, Integer::sum);
+        }
+        return amount;
+    }
+
+    /** 库存校验：先全部校验，再做扣减，避免部分扣减。 */
+    private static void checkInventory(Connection c, Map<Long, Integer> productQty) throws SQLException {
+        for (Map.Entry<Long, Integer> e : productQty.entrySet()) {
+            try (PreparedStatement ps = c.prepareStatement(
+                    "SELECT name, quantity FROM stock WHERE product_id=?")) {
+                ps.setLong(1, e.getKey());
+                try (ResultSet rs = ps.executeQuery()) {
+                    while (rs.next()) {
+                        if (rs.getInt(2) < e.getValue()) {
+                            throw new IllegalArgumentException("库存不足: " + rs.getString(1)
+                                    + "（需 " + e.getValue() + "，余 " + rs.getInt(2) + "）");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /** 扣减库存：带条件更新兜底，防并发超卖。 */
+    private static void deductInventory(Connection c, Map<Long, Integer> productQty) throws SQLException {
+        for (Map.Entry<Long, Integer> e : productQty.entrySet()) {
+            try (PreparedStatement ps = c.prepareStatement(
+                    "UPDATE stock SET quantity=quantity-? WHERE product_id=? AND quantity>=?")) {
+                ps.setInt(1, e.getValue());
+                ps.setLong(2, e.getKey());
+                ps.setInt(3, e.getValue());
+                if (ps.executeUpdate() == 0) throw new IllegalArgumentException("库存不足，下单失败");
+            }
+        }
+    }
+
+    /** 写订单主表与明细表，返回新订单 ID（下单落库；支付在 pay() 中完成）。 */
+    private static long saveOrder(Connection c, Integer memberId, BigDecimal amount,
+                                  List<Object[]> itemRows) throws SQLException {
+        String orderNo = "T" + new SimpleDateFormat("yyyyMMddHHmmss").format(new Date())
+                + String.format("%03d", new Random().nextInt(1000));
+        long orderId;
+        try (PreparedStatement po = c.prepareStatement(
+                "INSERT INTO orders(order_no, member_id, amount, status) VALUES (?,?,?,'CREATED')",
+                Statement.RETURN_GENERATED_KEYS)) {
+            po.setString(1, orderNo);
+            if (memberId == null) po.setNull(2, Types.BIGINT);
+            else po.setLong(2, memberId);
+            po.setBigDecimal(3, amount);
+            po.executeUpdate();
+            try (ResultSet keys = po.getGeneratedKeys()) {
+                keys.next();
+                orderId = keys.getLong(1);
+            }
+        }
+        try (PreparedStatement pi = c.prepareStatement(
+                "INSERT INTO order_item(order_id, product_id, product_name, spec_name, price, quantity, subtotal) " +
+                "VALUES (?,?,?,?,?,?,?)")) {
+            for (Object[] r : itemRows) {
+                pi.setLong(1, orderId);
+                pi.setLong(2, (Long) r[0]);
+                pi.setString(3, (String) r[1]);
+                pi.setString(4, (String) r[2]);
+                pi.setBigDecimal(5, (BigDecimal) r[3]);
+                pi.setInt(6, (Integer) r[4]);
+                pi.setBigDecimal(7, (BigDecimal) r[5]);
+                pi.executeUpdate();
+            }
+        }
+        return orderId;
+    }
+
+    /** 低库存预警：扣减后低于阈值的原料写入 warnings。 */
+    private static void warnLowStock(Connection c, Map<Long, Integer> productQty,
+                                     List<String> warnings) throws SQLException {
+        for (Long pid : productQty.keySet()) {
+            try (PreparedStatement ps = c.prepareStatement(
+                    "SELECT name, quantity, threshold FROM stock WHERE product_id=? AND quantity < threshold")) {
+                ps.setLong(1, pid);
+                try (ResultSet rs = ps.executeQuery()) {
+                    while (rs.next()) {
+                        warnings.add("⚠ 库存预警: " + rs.getString(1)
+                                + " 仅剩 " + rs.getInt(2) + " " + "（阈值 " + rs.getInt(3) + "），请及时补货");
+                    }
+                }
             }
         }
     }

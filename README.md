@@ -17,13 +17,29 @@
 
 系统分**游客 / 会员 / 管理员**三种身份，导航随登录身份切换（`_header.jsp`）。
 
+导航栏权限控制实现于 `src/main/webapp/WEB-INF/jsp/_header.jsp`，依据 `session` 中三个键做三分支渲染，只显示当前身份可见的入口：
+
+```jsp
+<s:if test="#session.loginAdminName != null">        <%-- 管理员：菜单/订单/会员积分/库存 --%>
+    … menu.action / orders.action / member.action / stock.action …
+</s:if>
+<s:elseif test="#session.loginMemberName != null">   <%-- 会员：点单/我的订单/个人中心 --%>
+    … order.action / my-orders.action / profile.action …
+</s:elseif>
+<s:else>                                             <%-- 游客：仅点单 + 登录/注册入口 --%>
+    … order.action + login.action …
+</s:else>
+```
+
+对应的服务端守卫在 `LoginAction.requireAdmin()` 与各管理端 Action：未登录管理员访问管理端时写 `session.flashError` 并 `redirectAction login`，前端导航隐藏与服务端校验形成双重权限控制。
+
 ### 用户端
 
 | 功能 | 入口 | 说明 |
 |---|---|---|
 | 浏览菜单并点单 | `/order.action` | 左侧分类栏 + 饮品卡片，按「饮品 → 规格（中杯/大杯）」加入购物车；游客也可下单 |
 | 注册 / 登录 | `/login.action` | 手机号 + 密码注册（密码 ≥ 6 位，手机号为 6–20 位数字，手机号唯一）；登录后自动回到点单页 |
-| 支付订单 | `/pay.action?id=订单ID` | 选择支付方式（模拟），支持选用积分抵扣券；支付成功按实付金额累计积分 |
+| 支付订单 | `/pay.action?id=订单ID` | 选择支付方式（模拟）；会员可选系统预置的积分抵扣规则（5 元券 200 分 / 15 元券 500 分）抵扣，支付成功按实付金额累计积分 |
 | 我的订单 | `/my-orders.action` | 仅显示当前登录会员名下订单，可继续支付或取消待支付订单 |
 | 个人中心 | `/profile.action` | 会员等级（普通 / 银卡 ≥ 100 分 / 金卡 ≥ 500 分）、积分余额、历史订单、我的评价 |
 | 订单评价 | `/review.action?orderId=订单ID` | 仅**已完成**订单可评价一次，1–5 星 + 文字说明 |
@@ -44,7 +60,7 @@
 3. **每卖 1 杯，绑定该饮品的每条库存各扣 1**；通用原料（`product_id IS NULL`，如杯子、吸管）不自动扣减。
 4. **库存不足不下单**：扣减语句带 `WHERE product_id=? AND quantity>=?` 条件更新兜底，影响行数为 0 即判定失败，防止并发超卖。
 5. **订单状态机**：`CREATED（待支付）→ PAID（已支付）→ COMPLETED（已完成）`，或 `CREATED → CANCELLED（已取消）`；仅待支付可支付/取消，取消时回滚库存；仅已支付可完成（`OrderService.pay / complete / cancel`）。
-6. **积分**：支付成功按实付金额累计积分，**实付 1 元 = 1 积分（向下取整）**，同时写 `point_log` 流水；积分抵扣券（200 分抵 5 元、500 分抵 15 元）在支付时校验余额并扣减，抵扣后金额不为负。
+6. **积分**：支付成功按实付金额累计积分，**实付 1 元 = 1 积分（向下取整）**，同时写 `point_log` 流水；抵扣规则由 `redeem_rule` 表预置（200 分抵 5 元、500 分抵 15 元），支付页选券或管理端会员积分页「积分兑换」按规则核销时均校验余额并扣减，抵扣后金额不为负（**系统使用预置规则，不提供自定义生成兑换券界面**）。
 7. **评价**：仅订单所属会员、仅 `COMPLETED` 状态、每单一次（`ReviewService.save`，行锁 `FOR UPDATE`）。
 8. **权限守卫**：管理端 Action 统一调用 `LoginAction.requireAdmin()`，未登录管理员时写 `flashError` 并跳转登录页；用户端订单只按会话中的 `loginMemberId` 过滤，防越权看单。
 9. **演示数据自动升级**：启动时若 `meta.menu != 'v2'`，清空并重建菜单、规格、库存，重置自增 ID 后导入 `menu.sql`，保证硬编码的 `product_id/category_id` 对齐。
